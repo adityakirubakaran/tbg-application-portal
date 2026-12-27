@@ -1,0 +1,370 @@
+// TBG Application Portal — data model
+// Every applicant record hangs off a single User (keyed by @berkeley.edu email),
+// so an interest-form submission and a later application are tied to the same person.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  APPLICANT
+  REVIEWER
+  ADMIN
+}
+
+model User {
+  id          String    @id @default(cuid())
+  /// Always lowercase and always ending in @berkeley.edu (enforced in code).
+  email       String    @unique
+  name        String?
+  googleSub   String?   @unique
+  role        Role      @default(APPLICANT)
+  /// Shared answers (name, major, year…) carried across forms via Question.profileKey.
+  profile     Json      @default("{}")
+  /// Anonymous identifier shown to reviewers instead of name/email.
+  anonCode    String    @unique
+  disabled    Boolean   @default(false)
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  sessions     Session[]
+  submissions  Submission[]
+  assignments  Assignment[] @relation("ReviewerAssignments")
+  assignedBy   Assignment[] @relation("AssignedBy")
+  uploads      Upload[]
+  auditLogs    AuditLog[]
+  formsCreated Form[]
+  adjustments  ScoreAdjustment[]
+}
+
+model Session {
+  /// SHA-256 of the session token. The raw token only ever lives in the user's cookie.
+  id        String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+enum FormKind {
+  INTEREST
+  APPLICATION
+  /// Run outside the portal (e.g. a partner-club URM application) and imported from CSV.
+  EXTERNAL
+  OTHER
+}
+
+enum FormStatus {
+  DRAFT
+  OPEN
+  CLOSED
+}
+
+model Form {
+  id                   String     @id @default(cuid())
+  slug                 String     @unique
+  title                String
+  description          String     @default("")
+  kind                 FormKind   @default(OTHER)
+  status               FormStatus @default(DRAFT)
+  /// Semester / recruiting cycle label, e.g. "Spring 2027".
+  cycle                String     @default("")
+  opensAt              DateTime?
+  closesAt             DateTime?
+  allowEditAfterSubmit Boolean    @default(false)
+  confirmationMessage  String     @default("")
+  /// Auto-zero submissions whose highest GPTZero AI probability is >= this (0–1). Null = off.
+  aiZeroThreshold      Float?
+  /// Flag shown on candidates from this form in the overall ranking, e.g. "URM".
+  rankingFlag          String     @default("")
+  createdById          String?
+  createdBy            User?      @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  questions   Question[]
+  rubric      RubricCriterion[]
+  submissions Submission[]
+  imports     ImportBatch[]
+}
+
+enum QuestionType {
+  SECTION
+  SHORT_TEXT
+  LONG_TEXT
+  NUMBER
+  URL
+  PHONE
+  MULTIPLE_CHOICE
+  CHECKBOXES
+  DROPDOWN
+  DATE
+  LINEAR_SCALE
+  FILE_UPLOAD
+}
+
+model Question {
+  id         String       @id @default(cuid())
+  formId     String
+  form       Form         @relation(fields: [formId], references: [id], onDelete: Cascade)
+  position   Int
+  type       QuestionType
+  label      String
+  helpText   String       @default("")
+  required   Boolean      @default(false)
+  /// string[] for choice questions
+  options    Json         @default("[]")
+  /// Type-specific settings (maxLength, scale bounds, accepted file types…)
+  config     Json         @default("{}")
+  /// Hidden from reviewers (blind review).
+  isPii      Boolean      @default(false)
+  /// Run AI-writing detection on this answer.
+  aiCheck    Boolean      @default(false)
+  /// Links this answer to the applicant's shared profile so it pre-fills on other forms.
+  profileKey String?
+
+  answers Answer[]
+
+  @@index([formId, position])
+}
+
+enum SubmissionStatus {
+  DRAFT
+  SUBMITTED
+}
+
+enum Decision {
+  PENDING
+  INTERVIEW
+  ACCEPTED
+  WAITLISTED
+  REJECTED
+}
+
+model Submission {
+  id          String           @id @default(cuid())
+  formId      String
+  form        Form             @relation(fields: [formId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status      SubmissionStatus @default(DRAFT)
+  decision    Decision         @default(PENDING)
+  adminNotes  String           @default("")
+  /// Excludes this submission from the form's GPTZero auto-zero rule (false positives).
+  aiRuleExempt Boolean         @default(false)
+  /// Stage (tag) the applicant was at when rejected. Null + REJECTED = rejected at application review.
+  rejectedStageId String?
+  rejectedStage   Tag?         @relation("RejectedStage", fields: [rejectedStageId], references: [id], onDelete: SetNull)
+  /// Set when this submission came from a CSV import rather than the portal.
+  importBatchId   String?
+  importBatch     ImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+  submittedAt DateTime?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  answers     Answer[]
+  assignments Assignment[]
+  uploads     Upload[]
+  aiChecks    AiCheck[]
+  adjustments ScoreAdjustment[]
+  tags        SubmissionTag[]
+
+  @@unique([formId, userId])
+  @@index([userId])
+  @@index([formId, status])
+}
+
+model Answer {
+  id           String     @id @default(cuid())
+  submissionId String
+  submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  questionId   String
+  question     Question   @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  /// string | string[] | number | { files: string[] }
+  value        Json
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([submissionId, questionId])
+}
+
+model Upload {
+  id           String      @id @default(cuid())
+  userId       String
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  formId       String
+  questionId   String
+  submissionId String?
+  submission   Submission? @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  originalName String
+  mimeType     String
+  size         Int
+  sha256       String
+  /// Random, server-generated storage key. Never derived from user input.
+  storageKey   String      @unique
+  createdAt    DateTime    @default(now())
+
+  @@index([userId])
+  @@index([submissionId])
+}
+
+model RubricCriterion {
+  id          String @id @default(cuid())
+  formId      String
+  form        Form   @relation(fields: [formId], references: [id], onDelete: Cascade)
+  position    Int
+  label       String
+  description String @default("")
+  maxScore    Int    @default(5)
+  weight      Float  @default(1)
+  /// Optional descriptor for each score level, index 0 = score 1.
+  levels      Json   @default("[]")
+
+  @@index([formId, position])
+}
+
+model Assignment {
+  id           String     @id @default(cuid())
+  submissionId String
+  submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  reviewerId   String
+  reviewer     User       @relation("ReviewerAssignments", fields: [reviewerId], references: [id], onDelete: Cascade)
+  assignedById String?
+  assignedBy   User?      @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime   @default(now())
+
+  review Review?
+
+  @@unique([submissionId, reviewerId])
+  @@index([reviewerId])
+}
+
+enum ReviewStatus {
+  DRAFT
+  SUBMITTED
+}
+
+model Review {
+  id           String       @id @default(cuid())
+  assignmentId String       @unique
+  assignment   Assignment   @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  /// { [criterionId]: score }
+  scores       Json         @default("{}")
+  notes        String       @default("")
+  status       ReviewStatus @default(DRAFT)
+  /// Weighted score normalised to 0–100, computed server-side on save.
+  totalScore   Float?
+  submittedAt  DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+}
+
+model AiCheck {
+  id             String     @id @default(cuid())
+  submissionId   String
+  submission     Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  questionId     String
+  provider       String     @default("gptzero")
+  /// ok | error | skipped
+  status         String
+  aiProbability  Float?
+  predictedClass String?
+  error          String?
+  raw            Json?
+  textHash       String
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  @@unique([submissionId, questionId])
+}
+
+model Setting {
+  key         String   @id
+  /// Secrets are AES-256-GCM encrypted with APP_SECRET before storage.
+  value       String
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action     String
+  targetType String?
+  targetId   String?
+  meta       Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId])
+}
+
+enum AdjustmentType {
+  DEDUCT
+  ZERO
+}
+
+/// Admin-applied penalty. Affects the final/ranked score only — reviewer scores are never modified.
+model ScoreAdjustment {
+  id           String         @id @default(cuid())
+  submissionId String
+  submission   Submission     @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  type         AdjustmentType
+  points       Float          @default(0)
+  reason       String
+  createdById  String?
+  createdBy    User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt    DateTime       @default(now())
+
+  @@index([submissionId])
+}
+
+/// Pipeline stage labels, e.g. "Indv. Interview", "Group Interview", "Meet & Greet".
+model Tag {
+  id          String          @id @default(cuid())
+  name        String          @unique
+  color       String          @default("navy")
+  createdAt   DateTime        @default(now())
+  submissions SubmissionTag[]
+  rejections  Submission[]    @relation("RejectedStage")
+}
+
+model SubmissionTag {
+  submissionId String
+  submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  tagId        String
+  tag          Tag        @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  createdById  String?
+  createdAt    DateTime   @default(now())
+
+  @@id([submissionId, tagId])
+  @@index([tagId])
+}
+
+model ImportBatch {
+  id          String       @id @default(cuid())
+  formId      String
+  form        Form         @relation(fields: [formId], references: [id], onDelete: Cascade)
+  filename    String
+  rowCount    Int
+  created     Int          @default(0)
+  updated     Int          @default(0)
+  skipped     Int          @default(0)
+  accounts    Int          @default(0)
+  mapping     Json         @default("{}")
+  createdById String?
+  createdAt   DateTime     @default(now())
+  submissions Submission[]
+
+  @@index([formId])
+}
